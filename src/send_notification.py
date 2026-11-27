@@ -7,6 +7,7 @@ from db_info.difference import DBAnalyzer
 import os
 
 from connectors.mysql import SQLConnector
+from telegram_directory import directory
 
 
 
@@ -41,16 +42,33 @@ def format_missing_tasks_markdown(missing_tasks):
 
 USERS, TOKEN, API_URL = get_creds()
 
-student_name = args.username 
+student_name = args.username.strip().lower()
 homework = args.homework
 
 
-bot = MyBot()
+def post(chat_id, data):
+    """Отправка с проверкой ответа: 403 — ученик заблокировал бота (видно в Administration)."""
+    r = requests.post(API_URL, data={'chat_id': chat_id, **data}, timeout=15)
+    if r.status_code == 403:
+        directory.mark_bot_blocked_by_user(chat_id)
+    elif not r.ok:
+        print(f"Telegram error {r.status_code} for chat {chat_id}: {r.text[:200]}")
+    return r
+
+
+# Кто есть кто — таблицы сайта (Administration), creds.ini как запасной вариант
+chat_id = directory.chat_by_name(student_name)
+if directory.is_blocked_name(student_name):
+    print(f"{student_name}: bot access is blocked by the admin — nothing sent")
+    chat_id = None
+elif chat_id is None:
+    print(f"{student_name}: no Telegram chat (not connected on the site and not in creds.ini)")
 
 if homework:
-    bot.send_notification(student_name, USERS[student_name], API_URL)
-    bot.send_notification(student_name, USERS['admin'], API_URL)
-else:
+    if chat_id is not None:
+        post(chat_id, {'text': f'Homework is added successfully for {student_name}'})
+    post(USERS['admin'], {'text': f'Homework is added successfully for {student_name}'})
+elif chat_id is not None:
     print('Start of Analysis...')
     obj = DBAnalyzer()
     filtered_df = obj._get_mongo_df(student_name)
@@ -61,4 +79,4 @@ else:
 
     formatted_message = format_missing_tasks_markdown(nums)
 
-    MyBot().send_notification_free(USERS[student_name], API_URL, formatted_message)
+    post(chat_id, {'text': formatted_message, 'parse_mode': 'MarkdownV2'})

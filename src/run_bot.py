@@ -7,7 +7,10 @@ from typing import Dict, Any, Optional
 from datetime import datetime
 
 from telegram import Update, InlineQueryResultArticle, InputTextMessageContent
-from telegram.ext import ContextTypes, CommandHandler, InlineQueryHandler, ChosenInlineResultHandler
+from telegram.ext import (
+    ApplicationHandlerStop, ContextTypes, CommandHandler, InlineQueryHandler,
+    ChosenInlineResultHandler, TypeHandler,
+)
 
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import BSON
@@ -31,6 +34,36 @@ logging.basicConfig(
 
 # ----------------- CREDS / CONFIG -----------------
 USERS, TOKEN, API_URL = get_creds()
+
+# Кто есть кто: таблицы сайта (Administration → Telegram bot) с creds.ini как запасным
+# вариантом. USERS — тот же словарь, что и раньше, но обновляется на месте раз в минуту:
+# подключённые на сайте добавляются, заблокированные админом убираются.
+from telegram_directory import BLOCKED_TEXT, directory
+
+USERS_SYNC_SECONDS = 60
+
+
+def sync_users() -> set:
+    """Привести USERS к актуальному списку. Возвращает имена, которых раньше не было."""
+    try:
+        directory.refresh(force=True)
+        fresh = {n: c for n, c in directory.all_chats().items()
+                 if n == "admin" or not directory.is_blocked_name(n)}
+    except Exception as e:
+        logging.warning("USERS sync failed, keeping the current list: %s", e)
+        return set()
+    if "admin" not in fresh and "admin" in USERS:
+        fresh["admin"] = USERS["admin"]
+    added = set(fresh) - set(USERS)
+    removed = set(USERS) - set(fresh)
+    if added or removed or any(USERS.get(n) != c for n, c in fresh.items()):
+        USERS.clear()
+        USERS.update(fresh)
+        logging.info("USERS synced: %d users (+%s, -%s)", len(USERS), sorted(added), sorted(removed))
+    return added
+
+
+sync_users()
 
 
 def _check_admin_identity():
@@ -979,8 +1012,72 @@ async def on_send(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         logging.exception("Failed to send message to %s", target_student)
 
 
+# ----------------- ACCESS / LINKING -----------------
+async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Перед любым обработчиком: заблокированному админом ученику — одно сообщение,
+    дальше обработка не идёт."""
+    chat = update.effective_chat
+    if chat is None:
+        return
+    try:
+        blocked = await asyncio.to_thread(directory.is_blocked_chat, chat.id)
+    except Exception as e:
+        logging.warning("access check failed for chat %s: %s", chat.id, e)
+        return
+    if blocked:
+        logging.info("Blocked chat %s tried: %r", chat.id,
+                     update.effective_message.text if update.effective_message else None)
+        await context.bot.send_message(chat_id=chat.id, text=BLOCKED_TEXT)
+        raise ApplicationHandlerStop
+
+
+async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/start <код> — подключение по одноразовой ссылке t.me/<бот>?start=<код> с сайта."""
+    if not update.effective_chat:
+        return
+    chat_id = update.effective_chat.id
+    if not context.args:
+        name = chat_id_to_student(chat_id)
+        text = (f"✅ You are connected as {name}." if name
+                else "Hi! To connect, open the link your teacher sent you.")
+        await context.bot.send_message(chat_id=chat_id, text=text)
+        return
+    try:
+        username = await asyncio.to_thread(directory.link, context.args[0].strip(), chat_id)
+    except Exception:
+        logging.exception("link failed for chat %s", chat_id)
+        await context.bot.send_message(chat_id=chat_id, text="Something went wrong, please try again later.")
+        return
+    if username is None:
+        await context.bot.send_message(
+            chat_id=chat_id, text="This link is invalid or has expired. Please ask your teacher for a new one.")
+        return
+    logging.info("Chat %s linked to %s", chat_id, username)
+    await asyncio.to_thread(sync_users)
+    if username in USERS and username != "admin":
+        context.application.create_task(recompute_student(context.application, username))
+    await context.bot.send_message(
+        chat_id=chat_id, text=f"✅ Connected as {username}. Use /todo to see your homework tasks.")
+    try:
+        await context.bot.send_message(chat_id=int(MyBot.get_admin_id()), text=f"Telegram connected: {username}")
+    except Exception as e:
+        logging.warning("cannot notify admin about link: %s", e)
+
+
+async def users_sync_loop(app) -> None:
+    """Раз в минуту — подключения/блокировки с сайта без перезапуска бота."""
+    while True:
+        await asyncio.sleep(USERS_SYNC_SECONDS)
+        added = await asyncio.to_thread(sync_users)
+        for student in added:
+            if student != "admin":
+                app.create_task(recompute_student(app, student))
+
+
 # ----------------- PTB APP INIT -----------------
 async def _post_init(app):
+    app.add_handler(TypeHandler(Update, access_gate), group=-1)
+    app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler(["todo", "progress", "status", "check"], on_status))
     app.add_handler(CommandHandler(["todod", "progress_date", "status_date", "check_date"], on_status_date))
     app.add_handler(InlineQueryHandler(on_inline_query))
@@ -993,6 +1090,7 @@ async def _post_init(app):
         app.create_task(recompute_student(app, student))
 
     app.create_task(watch_answers(app))
+    app.create_task(users_sync_loop(app))
 
 
 if __name__ == '__main__':
