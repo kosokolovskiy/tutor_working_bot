@@ -243,22 +243,39 @@ def split_text(text: str, limit: int = TG_TEXT_LIMIT) -> List[str]:
 
 # ─── Downloads (pictures, files) ─────────────────────────────────────
 
+# same domains as the site's download proxy (tutor_api tasks.py /download-proxy)
+ALLOWED_DOMAINS = ("sdamgia.ru", "kpolyakov.spb.ru")
+MAX_REDIRECTS = 5
+
+
+def _allowed(url: str) -> bool:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme in ("http", "https") and any(host == d or host.endswith("." + d) for d in ALLOWED_DOMAINS)
+
+
 def download(url: str) -> Optional[bytes]:
-    """Only https and only sdamgia hosts (the HTML came from outside); size limit as in Telegram."""
-    host = (urlsplit(url).hostname or "").lower()
-    if urlsplit(url).scheme != "https" or not (host == ALLOWED_HOST_SUFFIX or host.endswith("." + ALLOWED_HOST_SUFFIX)):
-        logging.warning(f"task_viewer: skipped download from {host}")
-        return None
+    """Only the allowed domains (the HTML came from outside) — checked on every redirect hop
+    (sdamgia's get_file?id=… redirects to the file). HTML instead of a file (captcha) → None.
+    Size limit as in Telegram."""
     try:
-        with requests.get(url, timeout=15, stream=True, allow_redirects=False) as r:
-            if r.status_code != 200:
+        for _ in range(MAX_REDIRECTS + 1):
+            if not _allowed(url):
+                logging.warning(f"task_viewer: skipped download from {urlsplit(url).hostname}")
                 return None
-            data = b""
-            for chunk in r.iter_content(64 * 1024):
-                data += chunk
-                if len(data) > MAX_DOWNLOAD_BYTES:
+            with requests.get(url, timeout=20, stream=True, allow_redirects=False) as r:
+                if r.is_redirect and r.headers.get("location"):
+                    url = urljoin(url, r.headers["location"])
+                    continue
+                if r.status_code != 200 or "text/html" in r.headers.get("content-type", ""):
                     return None
-            return data
+                data = b""
+                for chunk in r.iter_content(64 * 1024):
+                    data += chunk
+                    if len(data) > MAX_DOWNLOAD_BYTES:
+                        return None
+                return data
+        return None
     except Exception as e:
         logging.warning(f"task_viewer: download failed {url}: {type(e).__name__}")
         return None

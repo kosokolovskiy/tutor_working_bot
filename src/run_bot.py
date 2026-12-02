@@ -672,7 +672,8 @@ async def on_open_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     for i, url in enumerate(images, 1):
         data = await asyncio.to_thread(task_viewer.download, url)
         if not data or task_viewer.is_svg(data):
-            await context.bot.send_message(chat_id, f"[picture {i}] cannot be shown here — see the website.")
+            await context.bot.send_message(
+                chat_id, f'🖼 <a href="{html.escape(url)}">picture {i}</a>', parse_mode="HTML")
             continue
         try:
             await context.bot.send_photo(chat_id=chat_id, photo=data, caption=f"picture {i}")
@@ -682,7 +683,9 @@ async def on_open_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     for url, name in files:
         data = await asyncio.to_thread(task_viewer.download, url)
         if not data:
-            await context.bot.send_message(chat_id, f"[file: {name}] cannot be downloaded — see the website.")
+            # not downloaded (e.g. sdamgia asked for a captcha) — the same link as on the website
+            await context.bot.send_message(
+                chat_id, f'📎 <a href="{html.escape(url)}">{html.escape(name)}</a>', parse_mode="HTML")
             continue
         # link text is usually the file name ("17.txt"); URLs are often /get_file?id=...
         base = url.split("?")[0].rsplit("/", 1)[-1]
