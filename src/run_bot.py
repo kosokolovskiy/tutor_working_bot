@@ -709,6 +709,35 @@ async def on_open_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         reply_markup=ForceReply(input_field_placeholder=f"Answer for {task_num} · {num}"))
 
 
+async def _log_wrong_attempt(student: str, task_num: int, num: int, answer: str) -> None:
+    """Wrong answer from the bot → log_db.logs, in the same shape as the site writes it
+    (+ source='telegram_bot'). Correct answers from the bot are NOT saved: the task must be
+    submitted on the website. Never raises."""
+    try:
+        lesson_id = await asyncio.to_thread(task_viewer.active_lesson_id, student)
+    except Exception as e:
+        logging.warning("active lesson lookup failed for %s: %s", student, e)
+        lesson_id = None
+    now = datetime.utcnow()
+    doc = {
+        "task": str(task_num),
+        "num": int(num),
+        "answer": (answer or "").strip()[:4096],
+        "date": now.strftime("%Y-%m-%d %H-%M-%S"),
+        "username": student,
+        "is_correct": False,
+        "submitted_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "work_context": "lesson" if lesson_id else "outside_lesson",
+        "lesson_id": lesson_id,
+        "source": "telegram_bot",
+    }
+    try:
+        client = AsyncIOMotorClient(MONGO_URI)
+        await client[DB_NAME][ANSWERS_COLL].insert_one(doc)
+    except Exception:
+        logging.exception("wrong attempt not saved: %s %s/%s", student, task_num, num)
+
+
 async def on_task_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """A text message after a task was opened → ✅ / ❌. The correct answer is never shown.
     Without an opened task the message is ignored (other bot features stay as they were)."""
@@ -734,6 +763,10 @@ async def on_task_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         text = f"✅ Correct — {label}.\nDon't forget to submit it on the website."
     else:
         text = f"❌ Incorrect — {label}. Try again."
+        # wrong attempts are saved like on the website (the admin's own tries are not)
+        student = chat_id_to_student(chat_id)
+        if student and not _is_admin_chat(chat_id):
+            await _log_wrong_attempt(student, task[0], task[1], msg.text)
     await context.bot.send_message(chat_id, text)
 
 

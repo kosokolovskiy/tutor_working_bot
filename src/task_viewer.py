@@ -88,6 +88,16 @@ def open_tasks(student: str, days_back: int = 350) -> List[Tuple[int, int]]:
     return sorted(assigned - done)
 
 
+def active_lesson_id(student: str) -> Optional[int]:
+    """Id of the student's active lesson (homework_control.lesson_sessions, as on the site)."""
+    with _connect() as sql:
+        sql.cursor.execute(
+            "SELECT id FROM homework_control.lesson_sessions "
+            "WHERE student_username = %s AND status = 'active' LIMIT 1", (student,))
+        row = sql.cursor.fetchone()
+    return int(row[0]) if row else None
+
+
 def statement_html(task_num: int, num: int) -> Optional[str]:
     return _fetch("inf_tasks", task_num, num)
 
