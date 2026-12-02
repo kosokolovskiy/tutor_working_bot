@@ -7,7 +7,7 @@ from typing import Dict, Any, Optional
 from datetime import datetime
 
 from telegram import (Update, InlineQueryResultArticle, InputTextMessageContent,
-                      InlineKeyboardButton, InlineKeyboardMarkup)
+                      InlineKeyboardButton, InlineKeyboardMarkup, ForceReply)
 from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationHandlerStop, ContextTypes, CommandHandler, InlineQueryHandler,
@@ -666,9 +666,9 @@ async def on_open_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await context.bot.send_message(chat_id, "Cannot load this task now. Please open it on the website.")
         return
     text, images, files = task_viewer.to_telegram(statement)
-    await context.bot.send_message(chat_id, f"📝 {_task_label(task_num, num)}")
-    for part in task_viewer.split_text(text):
-        await _send_html(context, chat_id, part)
+    title = f"📝 <b>{_task_label(task_num, num)}</b>"
+    for i, part in enumerate(task_viewer.split_text(text)):
+        await _send_html(context, chat_id, f"{title}\n\n{part}" if i == 0 else part)
     for i, url in enumerate(images, 1):
         data = await asyncio.to_thread(task_viewer.download, url)
         if not data or task_viewer.is_svg(data):
@@ -689,10 +689,12 @@ async def on_open_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         filename = name if "." in name else (base if "." in base else f"{name or 'file'}.dat")
         await context.bot.send_document(chat_id=chat_id, document=data, filename=filename)
     context.user_data["task"] = (task_num, num)
+    # ForceReply opens the reply field right away, with a hint inside it
     await context.bot.send_message(
         chat_id,
-        f"✍️ Send your answer for {_task_label(task_num, num)} as a message.\n"
-        "It is only checked here and not saved — submit it on the website as well.")
+        f"✍️ Type your answer for {_task_label(task_num, num)} and send it.\n"
+        "It is only checked here, not saved — submit it on the website as well.",
+        reply_markup=ForceReply(input_field_placeholder=f"Answer for {task_num} · {num}"))
 
 
 async def on_task_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

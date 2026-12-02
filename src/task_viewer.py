@@ -193,12 +193,16 @@ class _Converter(HTMLParser):
     def handle_data(self, data):
         if self._script:
             return
-        if self._sup:
-            mapped = data.translate(_SUP)
-            data = mapped if all(c in "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ " for c in mapped) else f"^({data})"
-        elif self._sub:
-            mapped = data.translate(_SUB)
-            data = mapped if all(c in "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ " for c in mapped) else f"_({data})"
+        # line breaks in HTML source are just spaces; real breaks come from <p>/<br>/<div>
+        data = re.sub(r"\s+", " ", data)
+        if self._sup or self._sub:
+            data = data.strip()
+            if not data:
+                return
+            table, allowed, mark = ((_SUP, "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ", "^") if self._sup
+                                    else (_SUB, "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎", "_"))
+            mapped = data.replace(" ", "").translate(table)
+            data = mapped if all(c in allowed for c in mapped) else f"{mark}({data})"
         self._emit(data)
 
 
@@ -208,7 +212,15 @@ def to_telegram(statement: str) -> Tuple[str, List[str], List[Tuple[str, str]]]:
     conv.feed(statement or "")
     conv.close()
     text = "".join(conv.out).replace("\xa0", " ")
-    text = re.sub(r"[ \t]+\n", "\n", text)
+    # tidy spaces outside <pre> (tables keep their column alignment)
+    chunks = re.split(r"(<pre>.*?</pre>)", text, flags=re.S)
+    for i in range(0, len(chunks), 2):
+        c = re.sub(r"[ \t]*\n[ \t]*", "\n", chunks[i])
+        chunks[i] = re.sub(r"[ \t]{2,}", " ", c)
+    text = "".join(chunks)
+    # "Tasks" / "Задание 77." — page heading from sdamgia, the bot shows its own title
+    text = re.sub(r"^\s*Tasks\s*\n", "", text)
+    text = re.sub(r"^\s*Задание\s+\d+\.?\s*\n", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return text, conv.images, conv.files
 
