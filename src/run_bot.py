@@ -6,11 +6,15 @@ import re
 from typing import Dict, Any, Optional
 from datetime import datetime
 
-from telegram import Update, InlineQueryResultArticle, InputTextMessageContent
+from telegram import (Update, InlineQueryResultArticle, InputTextMessageContent,
+                      InlineKeyboardButton, InlineKeyboardMarkup)
+from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationHandlerStop, ContextTypes, CommandHandler, InlineQueryHandler,
-    ChosenInlineResultHandler, TypeHandler,
+    ChosenInlineResultHandler, TypeHandler, CallbackQueryHandler, MessageHandler, filters,
 )
+import html
+import task_viewer
 
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import BSON
@@ -579,11 +583,14 @@ async def on_status_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         return
 
+    markup = await _task_buttons(context, target_student_name)
+
     if is_admin:
         await context.bot.send_message(
             requester_chat_id,
             formatted_msg,
-            parse_mode="Markdown"
+            parse_mode="Markdown",
+            reply_markup=markup,
         )
     else:
         recipients = {requester_chat_id}
@@ -595,7 +602,125 @@ async def on_status_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 admin_copy = f"👤 *Student:* `{target_student_name}`\n\n{formatted_msg}"
                 await context.bot.send_message(chat_id, admin_copy, parse_mode="Markdown")
             else:
-                await context.bot.send_message(chat_id, formatted_msg, parse_mode="Markdown")
+                await context.bot.send_message(chat_id, formatted_msg, parse_mode="Markdown",
+                                               reply_markup=markup)
+
+
+# ----------------- TASKS IN THE BOT (/todod buttons; answers are checked, never saved) -----------------
+
+MAX_TASK_BUTTONS = 90       # Telegram allows up to 100 buttons in one message
+ATTEMPTS_PER_TASK = 20      # per bot restart — enough to retry, not enough to brute-force
+
+
+def _task_label(task_num, num) -> str:
+    return f"Task {task_num} · {num}"
+
+
+def _is_admin_chat(chat_id: int) -> bool:
+    try:
+        return chat_id == int(MyBot.get_admin_id())
+    except Exception:
+        return False
+
+
+async def _task_buttons(context, student: str) -> Optional[InlineKeyboardMarkup]:
+    """Buttons for the open homework tasks. Columns `1`..`27` of `assigned` are read by name
+    (as on the site). The set is remembered for this chat: only these tasks can be opened."""
+    try:
+        tasks = await asyncio.to_thread(task_viewer.open_tasks, student)
+    except Exception:
+        logging.exception("task buttons failed for %s", student)
+        return None
+    context.user_data["todo"] = set(tasks)
+    if not tasks:
+        return None
+    buttons = [InlineKeyboardButton(f"{t} · {n}", callback_data=f"t:{t}:{n}") for t, n in tasks[:MAX_TASK_BUTTONS]]
+    return InlineKeyboardMarkup([buttons[i:i + 4] for i in range(0, len(buttons), 4)])
+
+
+async def _send_html(context, chat_id, text):
+    """Telegram HTML; if the converted statement is not valid for Telegram — plain text."""
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML",
+                                       disable_web_page_preview=True)
+    except BadRequest:
+        plain = html.unescape(re.sub(r"</?(b|i|pre)>", "", text))
+        await context.bot.send_message(chat_id=chat_id, text=plain, disable_web_page_preview=True)
+
+
+async def on_open_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Button 't:<task>:<num>' → statement, pictures, files; the next text message is the answer."""
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+    task_num, num = (int(x) for x in query.data.split(":")[1:])
+    if not _is_admin_chat(chat_id) and (task_num, num) not in context.user_data.get("todo", set()):
+        await context.bot.send_message(chat_id, "This task is not in your homework. Use /todod.")
+        return
+    try:
+        statement = await asyncio.to_thread(task_viewer.statement_html, task_num, num)
+    except Exception:
+        logging.exception("statement %s/%s failed", task_num, num)
+        statement = None
+    if not statement:
+        await context.bot.send_message(chat_id, "Cannot load this task now. Please open it on the website.")
+        return
+    text, images, files = task_viewer.to_telegram(statement)
+    await context.bot.send_message(chat_id, f"📝 {_task_label(task_num, num)}")
+    for part in task_viewer.split_text(text):
+        await _send_html(context, chat_id, part)
+    for i, url in enumerate(images, 1):
+        data = await asyncio.to_thread(task_viewer.download, url)
+        if not data or task_viewer.is_svg(data):
+            await context.bot.send_message(chat_id, f"[picture {i}] cannot be shown here — see the website.")
+            continue
+        try:
+            await context.bot.send_photo(chat_id=chat_id, photo=data, caption=f"picture {i}")
+        except BadRequest:
+            await context.bot.send_document(chat_id=chat_id, document=data, filename=f"picture_{i}",
+                                            caption=f"picture {i}")
+    for url, name in files:
+        data = await asyncio.to_thread(task_viewer.download, url)
+        if not data:
+            await context.bot.send_message(chat_id, f"[file: {name}] cannot be downloaded — see the website.")
+            continue
+        # link text is usually the file name ("17.txt"); URLs are often /get_file?id=...
+        base = url.split("?")[0].rsplit("/", 1)[-1]
+        filename = name if "." in name else (base if "." in base else f"{name or 'file'}.dat")
+        await context.bot.send_document(chat_id=chat_id, document=data, filename=filename)
+    context.user_data["task"] = (task_num, num)
+    await context.bot.send_message(
+        chat_id,
+        f"✍️ Send your answer for {_task_label(task_num, num)} as a message.\n"
+        "It is only checked here and not saved — submit it on the website as well.")
+
+
+async def on_task_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A text message after a task was opened → ✅ / ❌. The correct answer is never shown.
+    Without an opened task the message is ignored (other bot features stay as they were)."""
+    msg = update.effective_message
+    task = context.user_data.get("task")
+    if not task or msg is None or msg.via_bot is not None:
+        return
+    chat_id = update.effective_chat.id
+    attempts = context.user_data.setdefault("attempts", {})
+    attempts[task] = attempts.get(task, 0) + 1
+    if attempts[task] > ATTEMPTS_PER_TASK and not _is_admin_chat(chat_id):
+        await context.bot.send_message(chat_id, "Too many attempts for this task. Please check it on the website.")
+        return
+    try:
+        ok = await asyncio.to_thread(task_viewer.is_correct, task[0], task[1], msg.text)
+    except Exception:
+        logging.exception("answer check %s failed", task)
+        ok = None
+    label = _task_label(*task)
+    if ok is None:
+        text = f"Cannot check {label} now. Please check it on the website."
+    elif ok:
+        text = f"✅ Correct — {label}.\nDon't forget to submit it on the website."
+    else:
+        text = f"❌ Incorrect — {label}. Try again."
+    await context.bot.send_message(chat_id, text)
 
 
 async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1085,6 +1210,8 @@ async def _post_init(app):
     app.add_handler(CommandHandler(["debug_admin"], debug_admin))
     app.add_handler(CommandHandler(["hw_echo"], on_hw_echo))
     app.add_handler(CommandHandler(["send"], on_send))
+    app.add_handler(CallbackQueryHandler(on_open_task, pattern=r"^t:\d{1,2}:\d{1,7}$"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_task_answer))
 
     for student in USERS.keys():
         app.create_task(recompute_student(app, student))
