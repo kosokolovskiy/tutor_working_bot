@@ -3,10 +3,15 @@ from kosokolovsky_telegram_bot import MyBot
 from db_info.difference import DBAnalyzer
 from connectors.mysql import SQLConnector
 from main import doneOrNot
-from telegram import Update
-from telegram.ext import ApplicationHandlerStop, CommandHandler, TypeHandler
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
+from telegram.ext import (ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, MessageHandler,
+                          TypeHandler, filters)
 from telegram_directory import BLOCKED_TEXT, directory
+import task_viewer
 import asyncio
+import html
+import re
 import threading
 import configparser
 
@@ -99,6 +104,148 @@ async def start(update: Update, context):
 
 app.add_handler(TypeHandler(Update, access_gate), group=-1)
 app.add_handler(CommandHandler("start", start))
+
+
+# ─── /todo: homework tasks as buttons, statement, answer check (nothing is saved) ──────
+
+MAX_BUTTONS = 90            # Telegram allows up to 100 buttons in one message
+ATTEMPTS_PER_TASK = 20      # per bot restart — enough to retry, not enough to brute-force
+
+
+def _task_label(task_num, num) -> str:
+    return f"Task {task_num} · {num}"
+
+
+async def todo(update: Update, context):
+    """/todo — open homework tasks as buttons. Admin: /todo <student>."""
+    chat_id = update.effective_chat.id
+    is_admin = chat_id == directory.admin_id()
+    if is_admin:
+        if not context.args:
+            await context.bot.send_message(chat_id=chat_id, text="Usage: /todo <student>")
+            return
+        name = context.args[0].strip().lower()
+    else:
+        name = directory.name_by_chat(chat_id)
+        if not name:
+            await context.bot.send_message(chat_id=chat_id,
+                                           text="You are not connected. Open the link your teacher sent you.")
+            return
+    try:
+        tasks = await asyncio.to_thread(task_viewer.open_tasks, name)
+    except Exception as e:
+        logging.exception(f"/todo failed for {name}: {e}")
+        await context.bot.send_message(chat_id=chat_id, text="Something went wrong, please try again later.")
+        return
+    if not tasks:
+        await context.bot.send_message(chat_id=chat_id, text="✅ All is done. Enjoy the moment!")
+        return
+    # which tasks this chat may open (callback data can be forged by a modified client)
+    context.user_data["todo"] = set(tasks)
+    buttons = [InlineKeyboardButton(f"{t} · {n}", callback_data=f"t:{t}:{n}") for t, n in tasks[:MAX_BUTTONS]]
+    rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+    head = f"📌 ToDo{' for ' + name if is_admin else ''}: {len(tasks)} task(s). Tap a task to open it."
+    if len(tasks) > MAX_BUTTONS:
+        head += f"\nShowing the first {MAX_BUTTONS}."
+    await context.bot.send_message(chat_id=chat_id, text=head, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def _send_html(context, chat_id, text):
+    """Telegram HTML; if the converted statement is not valid for Telegram — plain text."""
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML",
+                                       disable_web_page_preview=True)
+    except BadRequest:
+        plain = html.unescape(re.sub(r"</?(b|i|pre)>", "", text))
+        await context.bot.send_message(chat_id=chat_id, text=plain, disable_web_page_preview=True)
+
+
+async def open_task(update: Update, context):
+    """Button 't:<task>:<num>' → statement, pictures, files; the next message is the answer."""
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+    task_num, num = (int(x) for x in query.data.split(":")[1:])
+    if chat_id != directory.admin_id() and (task_num, num) not in context.user_data.get("todo", set()):
+        await context.bot.send_message(chat_id=chat_id, text="This task is not in your homework. Use /todo.")
+        return
+    try:
+        statement = await asyncio.to_thread(task_viewer.statement_html, task_num, num)
+    except Exception as e:
+        logging.exception(f"statement {task_num}/{num} failed: {e}")
+        statement = None
+    if not statement:
+        await context.bot.send_message(chat_id=chat_id, text="Cannot load this task now. Please open it on the website.")
+        return
+    text, images, files = task_viewer.to_telegram(statement)
+    await context.bot.send_message(chat_id=chat_id, text=f"📝 {_task_label(task_num, num)}")
+    for part in task_viewer.split_text(text):
+        await _send_html(context, chat_id, part)
+    for i, url in enumerate(images, 1):
+        data = await asyncio.to_thread(task_viewer.download, url)
+        if not data or task_viewer.is_svg(data):
+            await context.bot.send_message(chat_id=chat_id, text=f"[picture {i}] cannot be shown here — see the website.")
+            continue
+        try:
+            await context.bot.send_photo(chat_id=chat_id, photo=data, caption=f"picture {i}")
+        except BadRequest:
+            await context.bot.send_document(chat_id=chat_id, document=data, filename=f"picture_{i}",
+                                            caption=f"picture {i}")
+    for url, name in files:
+        data = await asyncio.to_thread(task_viewer.download, url)
+        if not data:
+            await context.bot.send_message(chat_id=chat_id, text=f"[file: {name}] cannot be downloaded — see the website.")
+            continue
+        # link text is usually the file name ("17.txt"); URLs are often /get_file?id=…
+        base = url.split("?")[0].rsplit("/", 1)[-1]
+        filename = name if "." in name else (base if "." in base else f"{name or 'file'}.dat")
+        await context.bot.send_document(chat_id=chat_id, document=data, filename=filename)
+    context.user_data["task"] = (task_num, num)
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(f"✍️ Send your answer for {_task_label(task_num, num)} as a message.\n"
+              "It is only checked here and not saved — submit it on the website as well."))
+
+
+async def check_answer(update: Update, context):
+    """A text message after a task was opened → ✅ / ❌. The correct answer is never shown."""
+    chat_id = update.effective_chat.id
+    task = context.user_data.get("task")
+    if not task:
+        await context.bot.send_message(chat_id=chat_id, text="Use /todo to choose a task.")
+        return
+    attempts = context.user_data.setdefault("attempts", {})
+    attempts[task] = attempts.get(task, 0) + 1
+    if attempts[task] > ATTEMPTS_PER_TASK and chat_id != directory.admin_id():
+        await context.bot.send_message(chat_id=chat_id,
+                                       text="Too many attempts for this task. Please check it on the website.")
+        return
+    try:
+        ok = await asyncio.to_thread(task_viewer.is_correct, task[0], task[1], update.message.text)
+    except Exception as e:
+        logging.exception(f"answer check {task} failed: {e}")
+        ok = None
+    label = _task_label(*task)
+    if ok is None:
+        text = f"Cannot check {label} now. Please check it on the website."
+    elif ok:
+        text = f"✅ Correct — {label}.\nDon't forget to submit it on the website."
+    else:
+        text = f"❌ Incorrect — {label}. Try again."
+    await context.bot.send_message(chat_id=chat_id, text=text)
+
+
+async def set_commands(application):
+    await application.bot.set_my_commands([
+        BotCommand("todo", "Homework tasks: open a task and check your answer"),
+        BotCommand("check", "Homework tasks as a list"),
+    ])
+
+
+app.add_handler(CommandHandler("todo", todo))
+app.add_handler(CallbackQueryHandler(open_task, pattern=r"^t:\d{1,2}:\d{1,7}$"))
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, check_answer))
+app.post_init = set_commands
 
 
 def format_missing_tasks_markdown(missing_tasks):
