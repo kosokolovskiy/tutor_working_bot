@@ -608,6 +608,7 @@ async def on_status_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 # ----------------- TASKS IN THE BOT (/todod buttons; answers are checked, never saved) -----------------
 
+TASK_MARKS = ["🔵", "🟢", "🔴"]  # alternate by task number, in the order they appear
 MAX_TASK_BUTTONS = 90       # Telegram allows up to 100 buttons in one message
 ATTEMPTS_PER_TASK = 20      # per bot restart — enough to retry, not enough to brute-force
 
@@ -634,8 +635,16 @@ async def _task_buttons(context, student: str) -> Optional[InlineKeyboardMarkup]
     context.user_data["todo"] = set(tasks)
     if not tasks:
         return None
-    buttons = [InlineKeyboardButton(f"{t} · {n}", callback_data=f"t:{t}:{n}") for t, n in tasks[:MAX_TASK_BUTTONS]]
-    return InlineKeyboardMarkup([buttons[i:i + 4] for i in range(0, len(buttons), 4)])
+    # each task number gets its own colour mark and starts a new row (4 buttons per row)
+    rows, colours, last = [], {}, None
+    for t, n in tasks[:MAX_TASK_BUTTONS]:
+        mark = colours.setdefault(t, TASK_MARKS[len(colours) % len(TASK_MARKS)])
+        button = InlineKeyboardButton(f"{mark} {t} · {n}", callback_data=f"t:{t}:{n}")
+        if t != last or len(rows[-1]) == 4:
+            rows.append([])
+        rows[-1].append(button)
+        last = t
+    return InlineKeyboardMarkup(rows)
 
 
 async def _send_html(context, chat_id, text):
