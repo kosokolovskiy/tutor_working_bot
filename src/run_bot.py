@@ -15,6 +15,7 @@ from telegram.ext import (
 )
 import html
 import task_viewer
+import lessons_admin
 
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import BSON
@@ -709,6 +710,121 @@ async def on_open_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         reply_markup=ForceReply(input_field_placeholder=f"Answer for {task_num} · {num}"))
 
 
+# ----------------- LESSONS FROM THE BOT (admin only) -----------------
+
+LESSON_ASK_AFTER = 2 * 3600       # seconds from the start: "has the lesson ended?"
+LESSON_ASK_AGAIN = 3600           # after "No" — ask again in an hour
+LESSON_CHECK_EVERY = 300          # how often the reminder loop looks at active lessons
+
+
+def _end_button(session_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⏹ End lesson", callback_data=f"le:{session_id}")]])
+
+
+async def on_lesson(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/lesson <student> — start a lesson (or show the active one); /lesson — active lessons."""
+    chat_id = update.effective_chat.id
+    if not _is_admin_chat(chat_id):
+        return
+    try:
+        if not context.args:
+            active = await asyncio.to_thread(lessons_admin.active_sessions)
+            if not active:
+                await context.bot.send_message(chat_id, "No active lessons. Start one: /lesson <student>")
+            for a in active:
+                await context.bot.send_message(
+                    chat_id, f"🟢 Lesson #{a['id']} — {a['student']}, since {lessons_admin.msk(a['started_at'])}",
+                    reply_markup=_end_button(a["id"]))
+            return
+        student = _normalize_name(context.args[0])
+        if not await asyncio.to_thread(lessons_admin.is_student, student):
+            await context.bot.send_message(chat_id, f"Student not found: {student}")
+            return
+        r = await asyncio.to_thread(lessons_admin.start, student)
+    except Exception:
+        logging.exception("/lesson failed")
+        await context.bot.send_message(chat_id, "⚠️ Failed. Please try again or use the website.")
+        return
+    since = lessons_admin.msk(r["started_at"])
+    text = (f"▶️ Lesson #{r['id']} with {student} started at {since}." if r["created"]
+            else f"ℹ️ {student} already has an active lesson #{r['id']} (since {since}).")
+    await context.bot.send_message(chat_id, text, reply_markup=_end_button(r["id"]))
+
+
+async def _end_lesson(context, chat_id: int, session_id: int) -> None:
+    try:
+        r = await asyncio.to_thread(lessons_admin.end, session_id)
+    except Exception:
+        logging.exception("end lesson %s failed", session_id)
+        await context.bot.send_message(chat_id, "⚠️ Failed to end the lesson. Please use the website.")
+        return
+    context.bot_data.setdefault("lesson_ask_at", {}).pop(session_id, None)
+    if r is None:
+        await context.bot.send_message(chat_id, f"Lesson #{session_id} is not active any more.")
+        return
+    mins = int((r["ended_at"] - r["started_at"]).total_seconds() // 60)
+    await context.bot.send_message(
+        chat_id,
+        f"⏹ Lesson #{session_id} with {r['student']} ended at {lessons_admin.msk(r['ended_at'])} "
+        f"({mins // 60} h {mins % 60} min).\nWrong time? Fix it on the website, Lessons page.")
+
+
+async def on_lesson_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """le:<id> — end; lr:<id>:y / lr:<id>:n — answer to "has the lesson ended?"."""
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    if not _is_admin_chat(chat_id):
+        await query.answer()
+        return
+    await query.answer()
+    parts = query.data.split(":")
+    session_id = int(parts[1])
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)   # one answer per question
+    except BadRequest:
+        pass
+    if parts[0] == "le" or parts[-1] == "y":
+        await _end_lesson(context, chat_id, session_id)
+    else:
+        asks = context.bot_data.setdefault("lesson_ask_at", {})
+        asks[session_id] = asyncio.get_running_loop().time() + LESSON_ASK_AGAIN
+        await context.bot.send_message(chat_id, f"OK, lesson #{session_id} continues. I'll ask again in an hour.")
+
+
+async def lesson_reminder_loop(app) -> None:
+    """Every few minutes: an active lesson running for 2+ hours → ask the admin whether it has ended."""
+    while True:
+        await asyncio.sleep(LESSON_CHECK_EVERY)
+        try:
+            admin_id = int(MyBot.get_admin_id())
+            active = await asyncio.to_thread(lessons_admin.active_sessions)
+            asks = app.bot_data.setdefault("lesson_ask_at", {})
+            now_loop = asyncio.get_running_loop().time()
+            now = lessons_admin.utcnow()
+            active_ids = {a["id"] for a in active}
+            for sid in [k for k in asks if k not in active_ids]:   # ended elsewhere
+                asks.pop(sid, None)
+            for a in active:
+                if (now - a["started_at"]).total_seconds() < LESSON_ASK_AFTER:
+                    continue
+                if asks.get(a["id"], 0) > now_loop:
+                    continue
+                asks[a["id"]] = now_loop + LESSON_ASK_AGAIN        # no reply → ask again in an hour
+                hours = (now - a["started_at"]).total_seconds() / 3600
+                await app.bot.send_message(
+                    admin_id,
+                    f"⏰ Lesson #{a['id']} with {a['student']} started at {lessons_admin.msk(a['started_at'])} "
+                    f"({hours:.1f} h ago). Has it ended?",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("Yes, end it", callback_data=f"lr:{a['id']}:y"),
+                        InlineKeyboardButton("No", callback_data=f"lr:{a['id']}:n"),
+                    ]]))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("lesson reminder loop failed")
+
+
 async def _log_wrong_attempt(student: str, task_num: int, num: int, answer: str) -> None:
     """Wrong answer from the bot → log_db.logs, in the same shape as the site writes it
     (+ source='telegram_bot'). Correct answers from the bot are NOT saved: the task must be
@@ -1258,6 +1374,8 @@ async def _post_init(app):
     app.add_handler(CommandHandler(["hw_echo"], on_hw_echo))
     app.add_handler(CommandHandler(["send"], on_send))
     app.add_handler(CallbackQueryHandler(on_open_task, pattern=r"^t:\d{1,2}:\d{1,7}$"))
+    app.add_handler(CommandHandler("lesson", on_lesson))
+    app.add_handler(CallbackQueryHandler(on_lesson_button, pattern=r"^(le:\d+|lr:\d+:[yn])$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_task_answer))
 
     for student in USERS.keys():
@@ -1265,6 +1383,7 @@ async def _post_init(app):
 
     app.create_task(watch_answers(app))
     app.create_task(users_sync_loop(app))
+    app.create_task(lesson_reminder_loop(app))
 
 
 if __name__ == '__main__':
