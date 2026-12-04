@@ -1300,6 +1300,37 @@ async def on_send(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         logging.exception("Failed to send message to %s", target_student)
 
 
+# ----------------- HELP -----------------
+HELP_STUDENT = (
+    "<b>Commands</b>\n"
+    "/todo — your unfinished homework tasks\n"
+    "/todod — the same, grouped by date, with buttons: tap a task to open it here "
+    "and type your answer (it is only checked, not saved — submit it on the website as well)\n"
+    "/start — check that your Telegram is connected\n"
+    "/help — this message\n\n"
+    "Aliases: /progress, /status, /check = /todo; "
+    "/progress_date, /status_date, /check_date = /todod"
+)
+
+HELP_ADMIN = (
+    "\n\n<b>Admin</b>\n"
+    "/todo &lt;student&gt;, /todod &lt;student&gt; — a student's unfinished tasks\n"
+    "/lesson &lt;student&gt; — start a lesson; /lesson — active lessons with an End button\n"
+    "/send &lt;student&gt; &lt;text&gt; — message a student (Markdown, \\n = new line)\n"
+    "/hw_echo &lt;student&gt; — force a homework cache refresh\n"
+    "/debug_admin — show chat id and admin check"
+)
+
+
+async def on_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/help — list of commands; admin also sees the admin commands."""
+    if not update.effective_chat:
+        return
+    chat_id = update.effective_chat.id
+    text = HELP_STUDENT + (HELP_ADMIN if _is_admin_chat(chat_id) else "")
+    await context.bot.send_message(chat_id, text, parse_mode="HTML")
+
+
 # ----------------- ACCESS / LINKING -----------------
 async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Перед любым обработчиком: заблокированному админом ученику — одно сообщение,
@@ -1366,6 +1397,7 @@ async def users_sync_loop(app) -> None:
 async def _post_init(app):
     app.add_handler(TypeHandler(Update, access_gate), group=-1)
     app.add_handler(CommandHandler("start", on_start))
+    app.add_handler(CommandHandler("help", on_help))
     app.add_handler(CommandHandler(["todo", "progress", "status", "check"], on_status))
     app.add_handler(CommandHandler(["todod", "progress_date", "status_date", "check_date"], on_status_date))
     app.add_handler(InlineQueryHandler(on_inline_query))
