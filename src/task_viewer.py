@@ -294,3 +294,81 @@ def download(url: str) -> Optional[bytes]:
 def is_svg(data: bytes) -> bool:
     head = data[:512].lstrip().lower()
     return head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in data[:2048].lower())
+
+
+# ─── Manual homework (written on the site: homework_control.homework_md, kind='manual') ───
+
+def manual_homeworks(student: str, limit: int = 10) -> List[Tuple[str, str]]:
+    """Manual homework not marked done on the site: [(YYYY-MM-DD, Markdown)], newest first."""
+    with _connect() as sql:
+        sql.cursor.execute(
+            "SELECT hw_date, content_md FROM homework_control.homework_md "
+            "WHERE student_name = %s AND kind = 'manual' AND is_done = 0 "
+            "ORDER BY hw_date DESC LIMIT %s", ((student or "").lower(), int(limit)))
+        rows = sql.cursor.fetchall()
+    return [(str(d)[:10], md or "") for d, md in rows]
+
+
+def manual_homework(student: str, hw_date: str) -> Optional[str]:
+    with _connect() as sql:
+        sql.cursor.execute(
+            "SELECT content_md FROM homework_control.homework_md "
+            "WHERE student_name = %s AND hw_date = %s AND kind = 'manual'",
+            ((student or "").lower(), hw_date))
+        row = sql.cursor.fetchone()
+    return row[0] if row else None
+
+
+_MD_INLINE = re.compile(
+    r"`([^`\n]+)`"                                   # 1 code
+    r"|!?\[([^\]\n]*)\]\((https?://[^)\s]+)\)"       # 2,3 link / picture
+    r"|\*\*([^*\n]+)\*\*|__([^_\n]+)__"              # 4,5 bold
+    r"|\*([^*\n]+)\*|(?<!\w)_([^_\n]+)_(?!\w)")       # 6,7 italic
+
+
+def _md_inline(text: str) -> str:
+    out, pos = [], 0
+    for m in _MD_INLINE.finditer(text):
+        out.append(html.escape(text[pos:m.start()]))
+        code, label, url, b1, b2, i1, i2 = m.groups()
+        if code is not None:
+            out.append(f"<code>{html.escape(code)}</code>")
+        elif url is not None:
+            out.append(f'<a href="{html.escape(url)}">{html.escape(label or url)}</a>')
+        elif (b1 or b2) is not None:
+            out.append(f"<b>{html.escape(b1 or b2)}</b>")
+        else:
+            out.append(f"<i>{html.escape(i1 or i2)}</i>")
+        pos = m.end()
+    out.append(html.escape(text[pos:]))
+    return "".join(out)
+
+
+def md_to_telegram(md: str) -> str:
+    """Homework Markdown → the HTML subset Telegram supports (headings → bold, lists → •,
+    ``` blocks → <pre>, inline code / bold / italic / links). Anything else stays plain text."""
+    lines, out, code = (md or "").replace("\r\n", "\n").split("\n"), [], None
+    for line in lines:
+        if line.strip().startswith("```"):
+            if code is None:
+                code = []
+            else:
+                out.append("<pre>" + html.escape("\n".join(code)) + "</pre>")
+                code = None
+            continue
+        if code is not None:
+            code.append(line)
+            continue
+        h = re.match(r"^\s{0,3}#{1,6}\s+(.*)$", line)
+        li = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+        if h:
+            out.append(f"<b>{_md_inline(h.group(1).strip())}</b>")
+        elif re.match(r"^\s*([-*_]\s*){3,}$", line):
+            out.append("———")
+        elif li:
+            out.append(f"{li.group(1)}• {_md_inline(li.group(2))}")
+        else:
+            out.append(_md_inline(line))
+    if code is not None:
+        out.append("<pre>" + html.escape("\n".join(code)) + "</pre>")
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()

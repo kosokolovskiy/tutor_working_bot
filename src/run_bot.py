@@ -521,6 +521,8 @@ async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             else:
                 await context.bot.send_message(chat_id, cached_msg, parse_mode="Markdown")
 
+    await _send_manual_homework(context, requester_chat_id, target_student_name)
+
 
 async def on_status_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
@@ -606,6 +608,8 @@ async def on_status_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await context.bot.send_message(chat_id, formatted_msg, parse_mode="Markdown",
                                                reply_markup=markup)
 
+    await _send_manual_homework(context, requester_chat_id, target_student_name)
+
 
 # ----------------- TASKS IN THE BOT (/todod buttons; answers are checked, never saved) -----------------
 
@@ -654,7 +658,7 @@ async def _send_html(context, chat_id, text):
         await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML",
                                        disable_web_page_preview=True)
     except BadRequest:
-        plain = html.unescape(re.sub(r"</?(b|i|pre)>", "", text))
+        plain = html.unescape(re.sub(r"</?(b|i|pre|code)>|<a [^>]*>|</a>", "", text))
         await context.bot.send_message(chat_id=chat_id, text=plain, disable_web_page_preview=True)
 
 
@@ -708,6 +712,64 @@ async def on_open_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"✍️ Type your answer for {_task_label(task_num, num)} and send it.\n"
         "It is only checked here, not saved — submit it on the website as well.",
         reply_markup=ForceReply(input_field_placeholder=f"Answer for {task_num} · {num}"))
+
+
+# ----------------- MANUAL HOMEWORK (written on the site; /todo and /todod show it) -----------------
+
+SITE_URL = (os.getenv("SITE_URL") or "https://students.tutor-kosokolovskiy.com").rstrip("/")
+
+
+def _ddmm(hw_date: str) -> str:
+    try:
+        return datetime.strptime(hw_date, "%Y-%m-%d").strftime("%d.%m")
+    except ValueError:
+        return hw_date
+
+
+async def _send_manual_homework(context, chat_id: int, student: str) -> None:
+    """After /todo, /todod: list of manual homework not done yet, each with
+    «Open» (text in the chat) and «Open on website» buttons. Nothing if there is none."""
+    try:
+        hws = await asyncio.to_thread(task_viewer.manual_homeworks, student)
+    except Exception:
+        logging.exception("manual homework list failed for %s", student)
+        return
+    if not hws:
+        return
+    # which student each date belongs to (for the admin looking at another student)
+    context.user_data["manual_hw"] = {d: student for d, _ in hws}
+    rows = []
+    for d, _ in hws:
+        row = [InlineKeyboardButton(f"📖 Open {_ddmm(d)}", callback_data=f"md:{d}")]
+        if SITE_URL:
+            row.append(InlineKeyboardButton("🌐 Open on website", url=f"{SITE_URL}/homework/new"))
+        rows.append(row)
+    await context.bot.send_message(
+        chat_id, f"📄 Manual homework: {len(hws)}", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def on_open_manual_homework(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Button 'md:<YYYY-MM-DD>' → text of that manual homework in the chat."""
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+    hw_date = query.data.split(":", 1)[1]
+    student = context.user_data.get("manual_hw", {}).get(hw_date) or chat_id_to_student(chat_id)
+    if not student:
+        await context.bot.send_message(chat_id, "Please use /todod again.")
+        return
+    try:
+        md = await asyncio.to_thread(task_viewer.manual_homework, student, hw_date)
+    except Exception:
+        logging.exception("manual homework %s %s failed", student, hw_date)
+        md = None
+    if not md:
+        await context.bot.send_message(chat_id, "Cannot load this homework now. Please open it on the website.")
+        return
+    text = task_viewer.md_to_telegram(md) or "(empty)"
+    title = f"📄 <b>Homework {_ddmm(hw_date)}</b>"
+    for i, part in enumerate(task_viewer.split_text(text)):
+        await _send_html(context, chat_id, f"{title}\n\n{part}" if i == 0 else part)
 
 
 # ----------------- LESSONS FROM THE BOT (admin only) -----------------
@@ -1306,6 +1368,7 @@ HELP_STUDENT = (
     "/todo — your unfinished homework tasks\n"
     "/todod — the same, grouped by date, with buttons: tap a task to open it here "
     "and type your answer (it is only checked, not saved — submit it on the website as well)\n"
+    "Manual homework from the website is listed after /todo and /todod: open it here or on the website\n"
     "/start — check that your Telegram is connected\n"
     "/help — this message\n\n"
     "Aliases: /progress, /status, /check = /todo; "
@@ -1406,6 +1469,7 @@ async def _post_init(app):
     app.add_handler(CommandHandler(["hw_echo"], on_hw_echo))
     app.add_handler(CommandHandler(["send"], on_send))
     app.add_handler(CallbackQueryHandler(on_open_task, pattern=r"^t:\d{1,2}:\d{1,7}$"))
+    app.add_handler(CallbackQueryHandler(on_open_manual_homework, pattern=r"^md:\d{4}-\d{2}-\d{2}$"))
     app.add_handler(CommandHandler("lesson", on_lesson))
     app.add_handler(CallbackQueryHandler(on_lesson_button, pattern=r"^(le:\d+|lr:\d+:[yn])$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_task_answer))
